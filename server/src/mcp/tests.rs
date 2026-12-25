@@ -30,6 +30,14 @@ impl<'a> Client<'a> {
         }
     }
 
+    /// A connection that may change the directory, if the user may.
+    async fn to_write(server: &'a TestServer, user: &str) -> Self {
+        Self {
+            server,
+            token: server.connect_to_write(user).await.access,
+        }
+    }
+
     async fn send(&self, version: &str, method: &str, mut params: Value) -> Response {
         let mut request = TestRequest::post()
             .uri("/mcp")
@@ -97,8 +105,7 @@ fn ids(rows: &Value) -> Vec<&str> {
 async fn unauthenticated() {
     let server = TestServer::new().await;
     let post = || TestRequest::post().uri("/mcp").set_json(json!({}));
-    let metadata =
-        "resource_metadata=\"http://localhost:17170/.well-known/oauth-protected-resource/mcp\"";
+    let metadata = "resource_metadata=\"http://localhost:17170/.well-known/oauth-protected-resource/mcp\", scope=\"lldap:read lldap:write\"";
     let response = server.call(post()).await;
     assert_eq!(response.status, StatusCode::UNAUTHORIZED);
     assert_eq!(
@@ -590,5 +597,325 @@ async fn response_size() {
     for (tool, arguments) in [("get_user", arguments), ("get_current_user", json!({}))] {
         let error = client.error(tool, arguments).await;
         assert!(!error.contains("include_attributes"), "{error}");
+    }
+}
+
+const WRITE_TOOLS: [&str; 3] = [
+    "create_group",
+    "add_user_to_group",
+    "remove_user_from_group",
+];
+
+fn group_names(groups: &Value) -> Vec<&str> {
+    groups["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["name"].as_str().unwrap())
+        .collect()
+}
+
+#[actix_web::test]
+async fn write_tool_definitions() {
+    let server = TestServer::new().await;
+    server.add_user("admin", Some("lldap_admin")).await;
+    let client = Client::to_write(&server, "admin").await;
+    let result = client.result(V2025, "tools/list", json!({})).await;
+    let tools = result["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 9);
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let writes = WRITE_TOOLS.contains(&name);
+        assert_eq!(tool["annotations"]["readOnlyHint"], !writes, "{name}");
+        let description = tool["description"].as_str().unwrap();
+        assert_eq!(description.starts_with("Changes the directory"), writes);
+        assert_eq!(description.contains("Other systems take"), writes);
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    }
+    let destructive: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool["annotations"]["destructiveHint"] == true)
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(destructive, ["remove_user_from_group"]);
+    for version in [V2025, V2026] {
+        let method = if version == V2026 {
+            "server/discover"
+        } else {
+            "initialize"
+        };
+        let params = json!({
+            "protocolVersion": version,
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1" },
+        });
+        let result = client.result(version, method, params).await;
+        assert!(
+            result["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("change the directory"),
+            "{result}"
+        );
+    }
+
+    // A connection that only reads doesn't have them, whoever the user is.
+    let reader = Client::new(&server, "admin").await;
+    let result = reader.result(V2025, "tools/list", json!({})).await;
+    assert_eq!(result["tools"].as_array().unwrap().len(), 6);
+    for tool in WRITE_TOOLS {
+        let arguments = json!({ "name": "staff", "group_id": 1, "user_id": "admin" });
+        let params = json!({ "name": tool, "arguments": arguments });
+        let response = reader.send(V2025, "tools/call", params).await;
+        assert_eq!(response.json()["error"]["code"], -32602, "{tool}");
+    }
+    let groups = reader.success("list_groups", json!({})).await;
+    assert_eq!(group_names(&groups), ["lldap_admin"]);
+}
+
+#[actix_web::test]
+async fn groups_are_created() {
+    let server = TestServer::new().await;
+    server.add_user("admin", Some("lldap_admin")).await;
+    let client = Client::to_write(&server, "admin").await;
+    let name = "Function\\SalesOperations";
+    let group = client
+        .success("create_group", json!({ "name": name }))
+        .await;
+    assert_eq!(group["name"], name);
+    assert_eq!(group["member_count"], 0);
+    let id = group["id"].as_i64().unwrap();
+    assert_eq!(id, server.group_id(name).await.0 as i64);
+    let read = client.success("get_group", json!({ "group_id": id })).await;
+    assert_eq!(read["group"]["name"], name);
+    assert_eq!(read["group"]["uuid"], group["uuid"]);
+    assert_eq!(read["total"], 0);
+
+    // The same name, also in another case, is not a second group.
+    for duplicate in [name, "function\\salesoperations", "LLDAP_ADMIN"] {
+        let error = client
+            .error("create_group", json!({ "name": duplicate }))
+            .await;
+        assert!(error.contains("already a group"), "{error}");
+        assert!(error.contains("Nothing was created"), "{error}");
+    }
+    let error = client.error("create_group", json!({ "name": name })).await;
+    assert!(error.contains(&format!("its id is {id}")), "{error}");
+
+    for (arguments, expected) in [
+        (json!({}), "name"),
+        (json!({ "name": 1 }), "invalid type"),
+        (json!({ "name": "a", "members": [] }), "unknown field"),
+        (json!({ "name": "" }), "must not be empty"),
+        (json!({ "name": " staff" }), "must not be empty"),
+        (json!({ "name": "a\nb" }), "invisible characters"),
+        // It would look the same as the group that exists.
+        (
+            json!({ "name": "Function\\Sales\u{200b}Operations" }),
+            "invisible characters",
+        ),
+        (json!({ "name": "\u{202e}staff" }), "invisible characters"),
+        (json!({ "name": "a".repeat(256) }), "at most 255"),
+        // These give rights by their name alone.
+        (json!({ "name": "lldap_password_manager" }), "give rights"),
+        (json!({ "name": "LLDAP_Strict_Readonly" }), "give rights"),
+    ] {
+        let error = client.error("create_group", arguments.clone()).await;
+        assert!(error.contains(expected), "{arguments}: {error}");
+    }
+    let groups = client.success("list_groups", json!({})).await;
+    assert_eq!(group_names(&groups), [name, "lldap_admin"]);
+}
+
+#[actix_web::test]
+async fn members_are_added_and_removed() {
+    let server = TestServer::new().await;
+    server.add_user("admin", Some("lldap_admin")).await;
+    server.add_user("bob", Some("staff")).await;
+    server.add_user("carol", None).await;
+    let client = Client::to_write(&server, "admin").await;
+    let staff = server.group_id("staff").await.0;
+    let members = async || {
+        let group = client
+            .success("get_group", json!({ "group_id": staff }))
+            .await;
+        ids(&group["members"])
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let arguments = json!({ "group_id": staff, "user_id": "Carol" });
+    let result = client.success("add_user_to_group", arguments.clone()).await;
+    assert_eq!(
+        result,
+        json!({
+            "group": { "id": staff, "name": "staff" },
+            "user_id": "carol",
+            "is_member": true,
+            "changed": true,
+        })
+    );
+    assert_eq!(members().await, ["bob", "carol"]);
+    let result = client.success("add_user_to_group", arguments.clone()).await;
+    assert_eq!(
+        (&result["is_member"], &result["changed"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(members().await, ["bob", "carol"]);
+
+    let result = client
+        .success("remove_user_from_group", arguments.clone())
+        .await;
+    assert_eq!(
+        (&result["is_member"], &result["changed"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(members().await, ["bob"]);
+    let result = client
+        .success("remove_user_from_group", arguments.clone())
+        .await;
+    assert_eq!(
+        (&result["is_member"], &result["changed"]),
+        (&json!(false), &json!(false))
+    );
+    assert_eq!(members().await, ["bob"]);
+
+    for tool in ["add_user_to_group", "remove_user_from_group"] {
+        for (arguments, expected) in [
+            (json!({ "group_id": staff }), "user_id"),
+            (json!({ "user_id": "bob" }), "group_id"),
+            (
+                json!({ "group_id": "staff", "user_id": "bob" }),
+                "invalid type",
+            ),
+            (json!({ "group_id": 12345, "user_id": "bob" }), "no group"),
+            (json!({ "group_id": staff, "user_id": "nobody" }), "no user"),
+            (
+                json!({ "group_id": staff, "user_id": "bob", "group_name": "staff" }),
+                "unknown field",
+            ),
+        ] {
+            let error = client.error(tool, arguments.clone()).await;
+            assert!(error.contains(expected), "{tool} {arguments}: {error}");
+        }
+    }
+    assert_eq!(members().await, ["bob"]);
+}
+
+#[actix_web::test]
+async fn system_groups_are_not_changed() {
+    let server = TestServer::new().await;
+    for (name, group) in [
+        ("admin", Some("lldap_admin")),
+        ("manager", Some("lldap_password_manager")),
+        ("reader", Some("lldap_strict_readonly")),
+        ("bob", None),
+    ] {
+        server.add_user(name, group).await;
+    }
+    let client = Client::to_write(&server, "admin").await;
+    for (group, member) in [
+        ("lldap_admin", "admin"),
+        ("lldap_password_manager", "manager"),
+        ("lldap_strict_readonly", "reader"),
+    ] {
+        let id = server.group_id(group).await.0;
+        for (tool, user) in [
+            ("add_user_to_group", "bob"),
+            // Nor can the user add themselves, or take the rights away from someone.
+            ("add_user_to_group", "admin"),
+            ("remove_user_from_group", member),
+        ] {
+            let arguments = json!({ "group_id": id, "user_id": user });
+            let error = client.error(tool, arguments).await;
+            assert!(error.contains("give rights in LLDAP itself"), "{error}");
+        }
+        let read = client.success("get_group", json!({ "group_id": id })).await;
+        assert_eq!(ids(&read["members"]), [member]);
+    }
+    let me = client
+        .success("get_user", json!({ "user_id": "bob" }))
+        .await;
+    assert_eq!(me["groups"], json!([]));
+}
+
+#[actix_web::test]
+async fn only_administrators_change_the_directory() {
+    let server = TestServer::new().await;
+    for (name, group) in [
+        ("admin", Some("lldap_admin")),
+        ("manager", Some("lldap_password_manager")),
+        ("reader", Some("lldap_strict_readonly")),
+        ("bob", Some("staff")),
+    ] {
+        server.add_user(name, group).await;
+    }
+    let staff = server.group_id("staff").await.0;
+    let calls = [
+        ("create_group", json!({ "name": "sales" })),
+        // The same answer for a name that is taken: no way to find out which groups exist.
+        ("create_group", json!({ "name": "lldap_admin" })),
+        (
+            "add_user_to_group",
+            json!({ "group_id": staff, "user_id": "reader" }),
+        ),
+        (
+            "add_user_to_group",
+            json!({ "group_id": 12345, "user_id": "nobody" }),
+        ),
+        (
+            "add_user_to_group",
+            json!({ "group_id": 1, "user_id": "bob" }),
+        ),
+        (
+            "remove_user_from_group",
+            json!({ "group_id": staff, "user_id": "bob" }),
+        ),
+    ];
+    // The user allowed the connection to change the directory, but has no right to.
+    for name in ["manager", "reader", "bob"] {
+        let client = Client::to_write(&server, name).await;
+        let result = client.result(V2025, "tools/list", json!({})).await;
+        assert_eq!(result["tools"].as_array().unwrap().len(), 9);
+        for (tool, arguments) in &calls {
+            let error = client.error(tool, arguments.clone()).await;
+            assert!(
+                error.contains("may not change the directory"),
+                "{name} {tool}: {error}"
+            );
+        }
+    }
+    let admin = Client::to_write(&server, "admin").await;
+    let groups = admin.success("list_groups", json!({})).await;
+    assert_eq!(
+        group_names(&groups),
+        [
+            "lldap_admin",
+            "lldap_password_manager",
+            "lldap_strict_readonly",
+            "staff"
+        ]
+    );
+    let group = admin
+        .success("get_group", json!({ "group_id": staff }))
+        .await;
+    assert_eq!(ids(&group["members"]), ["bob"]);
+    let group = admin.success("get_group", json!({ "group_id": 1 })).await;
+    assert_eq!(ids(&group["members"]), ["admin"]);
+
+    // The rights are those of now: an administrator who is no longer one cannot change anything.
+    admin
+        .success("create_group", json!({ "name": "sales" }))
+        .await;
+    let group = server.group_id("lldap_admin").await;
+    server
+        .handler
+        .remove_user_from_group(&UserId::new("admin"), group)
+        .await
+        .unwrap();
+    for (tool, arguments) in &calls {
+        let error = admin.error(tool, arguments.clone()).await;
+        assert!(error.contains("may not change the directory"), "{error}");
     }
 }

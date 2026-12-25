@@ -9,6 +9,21 @@ From 1.0.0, the versions are those of lldap-modern. Each release says which LLDA
 version it is based on. The releases up to 0.6.4 are those of the original
 [LLDAP](https://github.com/lldap/lldap).
 
+## [1.2.0] 2026-12-25
+
+Based on LLDAP 0.6.4. The database is the same as in 1.0.0.
+
+### Added
+
+ - The MCP server can create groups and change their members, with the tools
+   `create_group`, `add_user_to_group` and `remove_user_from_group`. They need
+   the new OAuth scope `lldap:write`, which the user allows with a box on the
+   consent page, and a user who is a member of `lldap_admin`. The connections
+   made before keep reading only: connect the client again to change groups.
+   The members of `lldap_admin`, `lldap_password_manager` and
+   `lldap_strict_readonly` cannot be changed through MCP. See
+   [docs/mcp.md](docs/mcp.md).
+
 ## [1.1.0] 2026-12-07
 
 Based on LLDAP 0.6.4. The database is the same as in 1.0.0.

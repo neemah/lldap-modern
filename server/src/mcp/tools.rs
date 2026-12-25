@@ -35,6 +35,9 @@ pub enum Tool {
     ListGroups,
     GetGroup,
     GetSchema,
+    CreateGroup,
+    AddUserToGroup,
+    RemoveUserFromGroup,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -106,6 +109,23 @@ struct GetGroupArguments {
     offset: u32,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CreateGroupArguments {
+    /// The name of the new group, exactly as it should be, for example `Function\SalesOperations`.
+    /// Names that differ only by the case of the letters are the same name.
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MembershipArguments {
+    /// The id of the group, from list_groups or create_group.
+    group_id: i32,
+    /// The id of the user, which is also their login.
+    user_id: String,
+}
+
 const USER_TOO_LARGE: &str =
     "The user is too large for an answer, even without the custom attributes.";
 
@@ -121,6 +141,9 @@ impl Tool {
         Tool::ListGroups,
         Tool::GetGroup,
         Tool::GetSchema,
+        Tool::CreateGroup,
+        Tool::AddUserToGroup,
+        Tool::RemoveUserFromGroup,
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -135,10 +158,14 @@ impl Tool {
             Tool::ListGroups => "list_groups",
             Tool::GetGroup => "get_group",
             Tool::GetSchema => "get_schema",
+            Tool::CreateGroup => "create_group",
+            Tool::AddUserToGroup => "add_user_to_group",
+            Tool::RemoveUserFromGroup => "remove_user_from_group",
         }
     }
 
-    /// What the user must have allowed to use this tool. One that writes needs a new scope.
+    /// What the user must have allowed to use this tool. One that changes the directory needs
+    /// `Scope::Write`.
     pub fn scope(self) -> Scope {
         match self {
             Tool::GetCurrentUser
@@ -147,6 +174,7 @@ impl Tool {
             | Tool::ListGroups
             | Tool::GetGroup
             | Tool::GetSchema => Scope::Read,
+            Tool::CreateGroup | Tool::AddUserToGroup | Tool::RemoveUserFromGroup => Scope::Write,
         }
     }
 
@@ -158,6 +186,9 @@ impl Tool {
             Tool::ListGroups => "List groups",
             Tool::GetGroup => "Get a group and its members",
             Tool::GetSchema => "Get the attribute schema",
+            Tool::CreateGroup => "Create a group",
+            Tool::AddUserToGroup => "Add a user to a group",
+            Tool::RemoveUserFromGroup => "Remove a user from a group",
         }
     }
 
@@ -179,6 +210,15 @@ impl Tool {
             Tool::GetSchema => {
                 "The attributes that users and groups can have, with their types, and the additional LDAP object classes."
             }
+            Tool::CreateGroup => {
+                "Changes the directory: creates an empty group and returns it with its id. Other systems take their groups from this directory and can give access by the name of a group, so create one only when the user asked for it, with the name they gave. Fails if a group with this name exists, whatever the case of the letters. Only for members of lldap_admin, and not for the names that give rights in LLDAP itself (lldap_admin, lldap_password_manager, lldap_strict_readonly)."
+            }
+            Tool::AddUserToGroup => {
+                "Changes the directory: makes a user a direct member of a group. Other systems take the members of groups from this directory, so this can give the user access there: check the group and the user with get_group and get_user first, and do it only when the user asked for it. changed is false if they were already a member. Only for members of lldap_admin, and not for the groups that give rights in LLDAP itself (lldap_admin, lldap_password_manager, lldap_strict_readonly)."
+            }
+            Tool::RemoveUserFromGroup => {
+                "Changes the directory: removes a user from the direct members of a group. Other systems take the members of groups from this directory, so the user can lose access there: do it only when the user asked for it. changed is false if they were not a member. Only for members of lldap_admin, and not for the groups that give rights in LLDAP itself (lldap_admin, lldap_password_manager, lldap_strict_readonly)."
+            }
         }
     }
 
@@ -189,19 +229,35 @@ impl Tool {
             Tool::GetUser => schema_for_input::<GetUserArguments>(),
             Tool::ListGroups => schema_for_input::<ListGroupsArguments>(),
             Tool::GetGroup => schema_for_input::<GetGroupArguments>(),
+            Tool::CreateGroup => schema_for_input::<CreateGroupArguments>(),
+            Tool::AddUserToGroup | Tool::RemoveUserFromGroup => {
+                schema_for_input::<MembershipArguments>()
+            }
         }
         .expect("the arguments are a struct, so the schema is an object")
     }
 
     pub fn definition(self) -> ToolDefinition {
-        let read_only = self.scope() == Scope::Read;
+        let annotations = ToolAnnotations::with_title(self.title()).open_world(false);
+        let annotations = match self {
+            Tool::CreateGroup => annotations
+                .read_only(false)
+                .destructive(false)
+                .idempotent(false),
+            Tool::AddUserToGroup => annotations
+                .read_only(false)
+                .destructive(false)
+                .idempotent(true),
+            // It takes away what the membership gave.
+            Tool::RemoveUserFromGroup => annotations
+                .read_only(false)
+                .destructive(true)
+                .idempotent(true),
+            _ => annotations.read_only(true),
+        };
         ToolDefinition::new(self.name(), self.description(), self.input_schema())
             .with_title(self.title())
-            .with_annotations(
-                ToolAnnotations::with_title(self.title())
-                    .read_only(read_only)
-                    .open_world(false),
-            )
+            .with_annotations(annotations)
     }
 
     /// The names of the arguments, for the log. Unknown ones are left out, they can be anything.
@@ -232,6 +288,11 @@ impl Tool {
             Tool::GetSchema => {
                 parse::<NoArguments>(arguments)?;
                 get_schema(directory).await?
+            }
+            Tool::CreateGroup => create_group(directory, parse(arguments)?).await?,
+            Tool::AddUserToGroup => set_membership(directory, parse(arguments)?, true).await?,
+            Tool::RemoveUserFromGroup => {
+                set_membership(directory, parse(arguments)?, false).await?
             }
         };
         Ok(vec![ContentBlock::text(result.to_string())])
@@ -585,4 +646,32 @@ async fn get_schema<Backend: BackendHandler>(directory: &Directory<Backend>) -> 
         "extra_group_object_classes": classes(&schema.extra_group_object_classes),
     });
     single(result, "The schema is too large for an answer.")
+}
+
+async fn create_group<Backend: BackendHandler>(
+    directory: &Directory<Backend>,
+    arguments: CreateGroupArguments,
+) -> ToolResult<Value> {
+    let group = directory.create_group(&arguments.name).await?;
+    let schema = directory.schema().await?;
+    let mut result = render_group(&group, &schema.get_schema().group_attributes, false);
+    result.insert("member_count".into(), json!(0));
+    Ok(result.into())
+}
+
+async fn set_membership<Backend: BackendHandler>(
+    directory: &Directory<Backend>,
+    arguments: MembershipArguments,
+    member: bool,
+) -> ToolResult<Value> {
+    let user_id = UserId::new(&arguments.user_id);
+    let (group, changed) = directory
+        .set_membership(GroupId(arguments.group_id), &user_id, member)
+        .await?;
+    Ok(json!({
+        "group": { "id": group.group_id.0, "name": group.display_name.as_str() },
+        "user_id": user_id.as_str(),
+        "is_member": member,
+        "changed": changed,
+    }))
 }

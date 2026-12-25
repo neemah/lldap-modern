@@ -1,6 +1,6 @@
 [package]
 name = "lldap_validation"
-version = "1.1.0"
+version = "1.2.0"
 authors = ["Simon Broeng Jensen <sbj@cwconsult.dk>"]
 description = "Validation logic for LLDAP"
 edition.workspace = true

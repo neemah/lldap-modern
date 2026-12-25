@@ -1,6 +1,6 @@
 [package]
 name = "lldap_frontend_opaque"
-version = "1.1.0"
+version = "1.2.0"
 description = "WASM bindings for the client side of the LLDAP authentication protocol"
 edition.workspace = true
 authors.workspace = true

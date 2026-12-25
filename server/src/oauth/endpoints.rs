@@ -2,7 +2,7 @@
 
 use super::{
     OAuthService,
-    protocol::{Scope, Scopes, ServerAddress, is_allowed_redirect_uri},
+    protocol::{Scope, Scopes, ServerAddress, is_allowed_redirect_uri, is_invisible},
     rate_limit::LimitError,
     store::{ACCESS_TOKEN_LIFETIME, Issued},
 };
@@ -103,9 +103,7 @@ fn clean_client_name(name: Option<String>) -> String {
     let name: String = name
         .unwrap_or_default()
         .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-        })
+        .filter(|c| !is_invisible(*c))
         .take(MAX_CLIENT_NAME_LENGTH)
         .collect();
     let name = name.trim();
@@ -177,7 +175,7 @@ async fn register(
                     "grant_types": ["authorization_code", "refresh_token"],
                     "response_types": ["code"],
                     "token_endpoint_auth_method": "none",
-                    "scope": Scopes::default().to_string(),
+                    "scope": Scopes::all().to_string(),
                 }),
             )
         }
