@@ -10,7 +10,7 @@ mod server;
 mod tools;
 
 use crate::{
-    oauth::{OAuthService, insert_cors_headers},
+    oauth::{OAuthService, insert_cors_headers, protocol::Scopes},
     tcp_backend_handler::TcpBackendHandler,
     tcp_server::AppState,
 };
@@ -44,12 +44,15 @@ fn unauthorized(service: &OAuthService, reason: &str, has_token: bool) -> HttpRe
     } else {
         ""
     };
+    // Clients ask for the scopes named here before the ones of the metadata. The user still
+    // chooses on the consent page whether the connection may change anything.
     HttpResponse::Unauthorized()
         .insert_header((
             header::WWW_AUTHENTICATE,
             format!(
-                "Bearer {error}resource_metadata=\"{}\"",
-                service.address.resource_metadata_url()
+                "Bearer {error}resource_metadata=\"{}\", scope=\"{}\"",
+                service.address.resource_metadata_url(),
+                Scopes::all()
             ),
         ))
         .json(json!({

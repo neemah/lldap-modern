@@ -82,7 +82,8 @@ The user always has to allow the connection, so a request with `prompt=none` get
 `interaction_required`.
 
 There are two scopes. `lldap:read` is what a client gets when it asks for nothing. `lldap:write` adds
-the tools that change the directory. When a client asks for it, the consent page has a box, not
+the tools that change the directory. The server names both to a client that comes without a token,
+so most clients ask for both. When a client asks for it, the consent page has a box, not
 checked, to allow the changes: without it the connection only reads. A connection never gets more
 than it was given, so to add the changes to an existing one, connect the client again.
 

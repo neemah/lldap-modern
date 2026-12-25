@@ -105,8 +105,7 @@ fn ids(rows: &Value) -> Vec<&str> {
 async fn unauthenticated() {
     let server = TestServer::new().await;
     let post = || TestRequest::post().uri("/mcp").set_json(json!({}));
-    let metadata =
-        "resource_metadata=\"http://localhost:17170/.well-known/oauth-protected-resource/mcp\"";
+    let metadata = "resource_metadata=\"http://localhost:17170/.well-known/oauth-protected-resource/mcp\", scope=\"lldap:read lldap:write\"";
     let response = server.call(post()).await;
     assert_eq!(response.status, StatusCode::UNAUTHORIZED);
     assert_eq!(
