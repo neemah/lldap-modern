@@ -177,7 +177,7 @@ async fn register(
                     "grant_types": ["authorization_code", "refresh_token"],
                     "response_types": ["code"],
                     "token_endpoint_auth_method": "none",
-                    "scope": Scopes::default().to_string(),
+                    "scope": Scopes::all().to_string(),
                 }),
             )
         }

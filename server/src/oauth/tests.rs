@@ -42,6 +42,7 @@ use url::Url;
 pub const REDIRECT_URI: &str = "http://localhost:33418/callback";
 const VERIFIER: &str = "a-code-verifier-that-is-long-enough-for-the-specification";
 const PASSWORD: &str = "correct horse";
+const READ_AND_WRITE: &str = "lldap:read lldap:write";
 
 pub struct Response {
     pub status: StatusCode,
@@ -346,6 +347,55 @@ impl TestServer {
         (client_id, session, tokens)
     }
 
+    /// Asks for a connection that may change the directory. The user checks the box that allows
+    /// it, or not.
+    async fn get_code_to_write(
+        &self,
+        client_id: &str,
+        session: &Cookie<'static>,
+        allow: bool,
+    ) -> String {
+        let query = authorize_query(client_id, &[("scope", Some(READ_AND_WRITE))]);
+        let page = self.authorize(&query, Some(session)).await;
+        assert!(page.body.contains("name=\"write\""), "{}", page.body);
+        let field = page.request_field();
+        let mut form = vec![("request", field.as_str()), ("decision", "approve")];
+        if allow {
+            form.push(("write", "yes"));
+        }
+        let request = TestRequest::post()
+            .uri("/oauth/authorize")
+            .cookie(session.clone())
+            .set_form(form);
+        self.call(request).await.location_parameter("code").unwrap()
+    }
+
+    /// A connection that may also change the directory.
+    pub async fn connect_to_write(&self, name: &str) -> Tokens {
+        let client_id = self.register().await;
+        let session = self.login(&client_id, name).await;
+        let code = self.get_code_to_write(&client_id, &session, true).await;
+        tokens_with_scope(&self.exchange(&client_id, &code).await, READ_AND_WRITE)
+    }
+
+    async fn tool_names(&self, access_token: &str) -> Vec<String> {
+        let response = self
+            .call(
+                TestRequest::post()
+                    .uri("/mcp")
+                    .insert_header((header::AUTHORIZATION, format!("Bearer {access_token}")))
+                    .insert_header((header::ACCEPT, "application/json, text/event-stream"))
+                    .set_json(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })),
+            )
+            .await;
+        response.json()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
     async fn is_valid(&self, access_token: &str) -> bool {
         let response = self
             .call(
@@ -433,11 +483,15 @@ fn authorize_query(client_id: &str, changes: &[(&str, Option<&str>)]) -> String 
 }
 
 fn tokens(response: &Response) -> Tokens {
+    tokens_with_scope(response, "lldap:read")
+}
+
+fn tokens_with_scope(response: &Response, scope: &str) -> Tokens {
     assert_eq!(response.status, StatusCode::OK, "{}", response.body);
     assert_eq!(response.header("cache-control"), "no-store");
     let body = response.json();
     assert_eq!(body["token_type"], "Bearer");
-    assert_eq!(body["scope"], "lldap:read");
+    assert_eq!(body["scope"], scope);
     Tokens {
         access: body["access_token"].as_str().unwrap().to_owned(),
         refresh: body["refresh_token"].as_str().unwrap().to_owned(),
@@ -660,7 +714,7 @@ async fn invalid_authorization_requests() {
         (("code_challenge", Some("short")), "invalid_request"),
         (("code_challenge_method", None), "invalid_request"),
         (("code_challenge_method", Some("plain")), "invalid_request"),
-        (("scope", Some("lldap:write")), "invalid_scope"),
+        (("scope", Some("lldap:admin")), "invalid_scope"),
         (
             ("resource", Some("https://other.example.com/mcp")),
             "invalid_target",
@@ -1201,4 +1255,95 @@ async fn pages_under_a_path() {
     let page = server.authorize(&query, Some(&session)).await;
     assert!(page.body.contains("action=\"/ldap/oauth/authorize\""));
     assert!(page.body.contains("href=\"/ldap/oauth/authorize?"));
+}
+
+#[actix_web::test]
+async fn changes_need_their_own_consent() {
+    let server = TestServer::new().await;
+    server.add_user("admin", Some("lldap_admin")).await;
+    server.add_user("bob", None).await;
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let metadata = server.call(TestRequest::get().uri(path)).await.json();
+        assert_eq!(
+            metadata["scopes_supported"],
+            json!(["lldap:read", "lldap:write"])
+        );
+    }
+    let client_id = server.register().await;
+    let session = server.login(&client_id, "admin").await;
+
+    // A client that doesn't ask to change anything gets no such choice.
+    let page = server
+        .authorize(&authorize_query(&client_id, &[]), Some(&session))
+        .await;
+    assert!(!page.body.contains("name=\"write\""), "{}", page.body);
+    assert!(page.body.contains("It will not be able to change anything"));
+
+    let query = authorize_query(&client_id, &[("scope", Some(READ_AND_WRITE))]);
+    let page = server.authorize(&query, Some(&session)).await;
+    assert!(!page.body.contains("It will not be able to change anything"));
+    assert!(
+        page.body
+            .contains("create groups and change who is in them")
+    );
+    assert!(!page.body.contains("checked"), "{}", page.body);
+    let bob = server.login(&client_id, "bob").await;
+    let page = server.authorize(&query, Some(&bob)).await;
+    assert!(page.body.contains("Only administrators can do that"));
+
+    // The box is not checked: the connection only reads.
+    let code = server.get_code_to_write(&client_id, &session, false).await;
+    let read = tokens(&server.exchange(&client_id, &code).await);
+    let read_tools = server.tool_names(&read.access).await;
+    assert_eq!(read_tools.len(), 6);
+    assert!(!read_tools.contains(&"create_group".to_owned()));
+    // And it cannot get more with its refresh token.
+    let response = server
+        .token(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", &client_id),
+            ("refresh_token", &read.refresh),
+            ("scope", READ_AND_WRITE),
+        ])
+        .await;
+    assert_eq!(
+        response.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        response.body
+    );
+    let read = tokens(&server.refresh(&client_id, &read.refresh).await);
+    assert_eq!(server.tool_names(&read.access).await.len(), 6);
+
+    let code = server.get_code_to_write(&client_id, &session, true).await;
+    let write = tokens_with_scope(&server.exchange(&client_id, &code).await, READ_AND_WRITE);
+    let write_tools = server.tool_names(&write.access).await;
+    assert_eq!(write_tools.len(), 9);
+    assert!(write_tools.contains(&"create_group".to_owned()));
+    let write = tokens_with_scope(
+        &server.refresh(&client_id, &write.refresh).await,
+        READ_AND_WRITE,
+    );
+    assert_eq!(server.tool_names(&write.access).await.len(), 9);
+    let scopes: Vec<_> = server
+        .connections(&session)
+        .await
+        .iter()
+        .map(|connection| connection["scope"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(scopes.len(), 2);
+    assert!(scopes.contains(&"lldap:read".to_owned()));
+    assert!(scopes.contains(&READ_AND_WRITE.to_owned()));
+
+    // Only to write is not a way around the choice either.
+    let query = authorize_query(&client_id, &[("scope", Some("lldap:write"))]);
+    let page = server.authorize(&query, Some(&session)).await;
+    let response = server
+        .decide(&page.request_field(), &session, "approve")
+        .await;
+    let code = response.location_parameter("code").unwrap();
+    tokens(&server.exchange(&client_id, &code).await);
 }

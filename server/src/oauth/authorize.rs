@@ -3,7 +3,9 @@
 use super::{
     OAuthService, State,
     pages::{self, ConsentPage, LoginPage},
-    protocol::{Scopes, ServerAddress, hash_secret, is_code_challenge, is_same_redirect_uri},
+    protocol::{
+        Scope, Scopes, ServerAddress, hash_secret, is_code_challenge, is_same_redirect_uri,
+    },
     store::{Client, NewGrant},
 };
 use crate::{
@@ -311,6 +313,8 @@ where
         redirect_host: &redirect_host,
         user: credentials.user.as_str(),
         reads_whole_directory: credentials.can_read_all(),
+        asks_to_write: scopes.contains(Scope::Write),
+        is_admin: credentials.is_admin(),
         switch_user_url: &authorize_url(address, &with_login_prompt(request.query_string(), true)),
         request: &pending.sign(&state.jwt_key),
     }
@@ -334,6 +338,8 @@ where
 struct ConsentForm {
     request: String,
     decision: String,
+    /// The box that allows changes, sent only when it is checked.
+    write: Option<String>,
 }
 
 async fn post_authorize<Backend>(
@@ -368,7 +374,10 @@ where
             pending.state.as_deref(),
         ));
     }
-    let scopes = Scopes::parse(&pending.scope).ok_or_else(|| session_ended("unknown scope"))?;
+    let mut scopes = Scopes::parse(&pending.scope).ok_or_else(|| session_ended("unknown scope"))?;
+    if form.write.is_none() {
+        scopes = scopes.without_write();
+    }
     let grant = NewGrant {
         client_id: pending.client_id,
         user_id: pending.user,

@@ -1,4 +1,5 @@
-//! The MCP server: read access to the directory for AI clients, on behalf of a user.
+//! The MCP server: access to the directory for AI clients, on behalf of a user. They read it, and
+//! change groups when the user allowed that.
 //!
 //! This module handles HTTP and authentication, `server` the protocol, `tools` the content.
 //! See docs/mcp.md, also for how to add a tool.

@@ -24,6 +24,8 @@ input { width: 100%; margin-bottom: 16px; padding: 10px; font: inherit; color: i
 button { flex: 1; padding: 12px; font: inherit; font-weight: 600; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
 button.primary { color: #fff; background: var(--accent); border-color: var(--accent); }
 button:disabled { opacity: 0.6; cursor: default; }
+.check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; margin-bottom: 16px; }
+.check input { width: auto; margin: 5px 0 0; }
 ";
 
 /// A second click on a button would send the form twice. The buttons are disabled after the event,
@@ -170,6 +172,9 @@ pub struct ConsentPage<'a> {
     pub redirect_host: &'a str,
     pub user: &'a str,
     pub reads_whole_directory: bool,
+    /// The application asked to change the directory too. The user allows that separately.
+    pub asks_to_write: bool,
+    pub is_admin: bool,
     pub switch_user_url: &'a str,
     /// The authorization request, signed for this user and session.
     pub request: &'a str,
@@ -177,17 +182,36 @@ pub struct ConsentPage<'a> {
 
 impl ConsentPage<'_> {
     pub fn render(self) -> HttpResponse {
-        let access = if self.reads_whole_directory {
-            "It will be able to read all the users, groups and attributes of this directory, as you can. If your rights change, so does what it can read. It will not be able to change anything, or to see passwords."
+        let scope = if self.reads_whole_directory {
+            "all the users, groups and attributes of this directory"
         } else {
-            "It will be able to read your own profile and groups, as you can. If your rights change, so does what it can read. It will not be able to change anything, or to see passwords."
+            "your own profile and groups"
         };
+        let (limit, write) = if !self.asks_to_write {
+            (
+                "It will not be able to change anything, or to see passwords.",
+                "",
+            )
+        } else if self.is_admin {
+            (
+                "It will not be able to see passwords.",
+                "<label class=\"check\"><input type=\"checkbox\" name=\"write\" value=\"yes\"><span>Also let it create groups and change who is in them. Other systems take their groups from this directory, so this can give people access there. It cannot change the groups that give rights in LLDAP itself.</span></label>\n",
+            )
+        } else {
+            (
+                "It will not be able to see passwords.",
+                "<label class=\"check\"><input type=\"checkbox\" name=\"write\" value=\"yes\"><span>Also let it create groups and change who is in them. Only administrators can do that, so this has no effect unless you become one.</span></label>\n",
+            )
+        };
+        let access = format!(
+            "It will be able to read {scope}, as you can. If your rights change, so does what it can read. {limit}"
+        );
         Page {
             status: StatusCode::OK,
             title: "Connect an application",
             head: "",
             body: &format!(
-                "<h1>Let “{}” access LLDAP as {}?</h1>\n<p>{access}</p>\n<p class=\"muted\">The application chose its name itself. The answer goes to <strong>{}</strong>: continue only if you started this connection.</p>\n<form method=\"post\" action=\"{}\">\n<input type=\"hidden\" name=\"request\" value=\"{}\">\n<div class=\"actions\">\n<button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>\n<button type=\"submit\" name=\"decision\" value=\"approve\" class=\"primary\">Allow</button>\n</div>\n</form>\n<p class=\"muted\"><a href=\"{}\">Use another account</a></p>\n",
+                "<h1>Let “{}” access LLDAP as {}?</h1>\n<p>{access}</p>\n<p class=\"muted\">The application chose its name itself. The answer goes to <strong>{}</strong>: continue only if you started this connection.</p>\n<form method=\"post\" action=\"{}\">\n<input type=\"hidden\" name=\"request\" value=\"{}\">\n{write}<div class=\"actions\">\n<button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>\n<button type=\"submit\" name=\"decision\" value=\"approve\" class=\"primary\">Allow</button>\n</div>\n</form>\n<p class=\"muted\"><a href=\"{}\">Use another account</a></p>\n",
                 escape(self.client_name),
                 escape(self.user),
                 escape(self.redirect_host),

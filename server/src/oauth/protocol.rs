@@ -8,19 +8,21 @@ use url::{Host, Url};
 
 const MAX_REDIRECT_URI_LENGTH: usize = 2048;
 
-/// What a client may do with a token. Tools that change the directory would get a scope of their
-/// own, so that existing connections cannot use them without a new consent.
+/// What a client may do with a token. The tools that change the directory have a scope of their
+/// own, which the user allows separately: a connection made without it cannot use them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
     Read,
+    Write,
 }
 
 impl Scope {
-    pub const ALL: &[Scope] = &[Scope::Read];
+    pub const ALL: &[Scope] = &[Scope::Read, Scope::Write];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Scope::Read => "lldap:read",
+            Scope::Write => "lldap:write",
         }
     }
 
@@ -48,6 +50,20 @@ impl Scopes {
 
     pub fn is_subset(&self, other: &Self) -> bool {
         self.0.is_subset(&other.0)
+    }
+
+    /// Everything that a client can ask for.
+    pub fn all() -> Self {
+        Self(Scope::ALL.iter().copied().collect())
+    }
+
+    /// What is left when the user doesn't allow changes.
+    pub fn without_write(&self) -> Self {
+        let mut scopes = self.0.clone();
+        scopes.remove(&Scope::Write);
+        // A client that only asked to write still gets a connection that works.
+        scopes.insert(Scope::Read);
+        Self(scopes)
     }
 }
 
@@ -342,8 +358,17 @@ mod tests {
     #[test]
     fn test_scopes() {
         assert_eq!(Scopes::parse("lldap:read"), Some(Scopes::default()));
-        assert_eq!(Scopes::parse("lldap:read lldap:write"), None);
+        assert_eq!(Scopes::parse("lldap:read lldap:write"), Some(Scopes::all()));
+        assert_eq!(Scopes::parse("lldap:read lldap:admin"), None);
         assert_eq!(Scopes::parse(" "), None);
         assert_eq!(Scopes::default().to_string(), "lldap:read");
+        assert_eq!(Scopes::all().to_string(), "lldap:read lldap:write");
+        assert!(!Scopes::default().contains(Scope::Write));
+        assert!(Scopes::default().is_subset(&Scopes::all()));
+        assert!(!Scopes::all().is_subset(&Scopes::default()));
+        for scopes in ["lldap:write", "lldap:read lldap:write", "lldap:read"] {
+            let scopes = Scopes::parse(scopes).unwrap();
+            assert_eq!(scopes.without_write(), Scopes::default());
+        }
     }
 }
