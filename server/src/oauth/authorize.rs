@@ -374,10 +374,12 @@ where
             pending.state.as_deref(),
         ));
     }
-    let mut scopes = Scopes::parse(&pending.scope).ok_or_else(|| session_ended("unknown scope"))?;
-    if form.write.is_none() {
-        scopes = scopes.without_write();
-    }
+    let scopes = Scopes::parse(&pending.scope).ok_or_else(|| session_ended("unknown scope"))?;
+    let scopes = if form.write.is_some() {
+        scopes.with_read()
+    } else {
+        scopes.without_write()
+    };
     let grant = NewGrant {
         client_id: pending.client_id,
         user_id: pending.user,

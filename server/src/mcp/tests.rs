@@ -709,7 +709,13 @@ async fn groups_are_created() {
         (json!({ "name": "a", "members": [] }), "unknown field"),
         (json!({ "name": "" }), "must not be empty"),
         (json!({ "name": " staff" }), "must not be empty"),
-        (json!({ "name": "a\nb" }), "control characters"),
+        (json!({ "name": "a\nb" }), "invisible characters"),
+        // It would look the same as the group that exists.
+        (
+            json!({ "name": "Function\\Sales\u{200b}Operations" }),
+            "invisible characters",
+        ),
+        (json!({ "name": "\u{202e}staff" }), "invisible characters"),
         (json!({ "name": "a".repeat(256) }), "at most 255"),
         // These give rights by their name alone.
         (json!({ "name": "lldap_password_manager" }), "give rights"),

@@ -1338,12 +1338,33 @@ async fn changes_need_their_own_consent() {
     assert!(scopes.contains(&"lldap:read".to_owned()));
     assert!(scopes.contains(&READ_AND_WRITE.to_owned()));
 
-    // Only to write is not a way around the choice either.
+    // A client that only asks to write still gets the tools that read, with the box or without.
     let query = authorize_query(&client_id, &[("scope", Some("lldap:write"))]);
     let page = server.authorize(&query, Some(&session)).await;
-    let response = server
-        .decide(&page.request_field(), &session, "approve")
-        .await;
+    let field = page.request_field();
+    let response = server.decide(&field, &session, "approve").await;
     let code = response.location_parameter("code").unwrap();
     tokens(&server.exchange(&client_id, &code).await);
+    let approve_to_write = async |field: &str| {
+        let form = [
+            ("request", field),
+            ("decision", "approve"),
+            ("write", "yes"),
+        ];
+        let request = TestRequest::post()
+            .uri("/oauth/authorize")
+            .cookie(session.clone())
+            .set_form(form);
+        let code = server.call(request).await.location_parameter("code");
+        server.exchange(&client_id, &code.unwrap()).await
+    };
+    let write = tokens_with_scope(&approve_to_write(&field).await, READ_AND_WRITE);
+    assert_eq!(server.tool_names(&write.access).await.len(), 9);
+
+    // The box does nothing for a client that didn't ask to change anything.
+    let page = server
+        .authorize(&authorize_query(&client_id, &[]), Some(&session))
+        .await;
+    let read = tokens(&approve_to_write(&page.request_field()).await);
+    assert_eq!(server.tool_names(&read.access).await.len(), 6);
 }

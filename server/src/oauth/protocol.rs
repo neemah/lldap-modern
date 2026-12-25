@@ -57,6 +57,13 @@ impl Scopes {
         Self(Scope::ALL.iter().copied().collect())
     }
 
+    /// A connection that changes the directory also reads it, whatever the client asked for.
+    pub fn with_read(&self) -> Self {
+        let mut scopes = self.0.clone();
+        scopes.insert(Scope::Read);
+        Self(scopes)
+    }
+
     /// What is left when the user doesn't allow changes.
     pub fn without_write(&self) -> Self {
         let mut scopes = self.0.clone();
@@ -135,6 +142,13 @@ impl ServerAddress {
     pub fn is_resource(&self, value: &str) -> bool {
         value.trim_end_matches('/') == self.resource()
     }
+}
+
+/// Characters that a reader doesn't see, such as the ones that change the direction of the text
+/// around them. With them, one name can pass for another.
+pub fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
 pub fn hash_secret(secret: &str) -> String {
@@ -369,6 +383,11 @@ mod tests {
         for scopes in ["lldap:write", "lldap:read lldap:write", "lldap:read"] {
             let scopes = Scopes::parse(scopes).unwrap();
             assert_eq!(scopes.without_write(), Scopes::default());
+            assert!(scopes.with_read().contains(Scope::Read));
+            assert_eq!(
+                scopes.with_read().contains(Scope::Write),
+                scopes.contains(Scope::Write)
+            );
         }
     }
 }

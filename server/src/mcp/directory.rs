@@ -1,5 +1,6 @@
 //! Access to the directory with the rights of a user, the same as in the GraphQL API.
 
+use crate::oauth::protocol::is_invisible;
 use lldap_access_control::{
     AccessControlledBackendHandler, AdminBackendHandler, ReadonlyBackendHandler,
     UserReadableBackendHandler,
@@ -198,9 +199,9 @@ impl<Backend: BackendHandler> Directory<Backend> {
                 "The name must not be empty, or start or end with a space.".to_owned(),
             ));
         }
-        if name.len() > MAX_GROUP_NAME_LENGTH || name.chars().any(char::is_control) {
+        if name.len() > MAX_GROUP_NAME_LENGTH || name.chars().any(is_invisible) {
             return Err(ToolError::Invalid(format!(
-                "The name must be at most {MAX_GROUP_NAME_LENGTH} bytes long, without control characters."
+                "The name must be at most {MAX_GROUP_NAME_LENGTH} bytes long, without control or invisible characters."
             )));
         }
         let exists = |(id, existing): (GroupId, GroupName)| {
